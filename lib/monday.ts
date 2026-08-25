@@ -4,11 +4,11 @@ const ENDPOINT = "https://api.monday.com/v2";
 
 function required(name: string): string {
   const value = process.env[name];
-  if (!value) throw new Error(`Missing environment variable: ${name}`);
-  return value;
+  if (!value) throw new Error(`Missing required environment variable: ${name}. Please check your .env.local configuration.`);
+  return value.trim();
 }
 
-async function monday<T>(query: string, variables: Record<string, unknown>) {
+async function mondayQuery<T>(query: string, variables: Record<string, unknown>): Promise<T> {
   const token = required("MONDAY_API_TOKEN");
   const res = await fetch(ENDPOINT, {
     method: "POST",
@@ -19,24 +19,34 @@ async function monday<T>(query: string, variables: Record<string, unknown>) {
     body: JSON.stringify({ query, variables }),
     cache: "no-store"
   });
+
   const body = await res.json();
   if (!res.ok || body.errors) {
-    throw new Error(body.errors?.map((e: any) => e.message).join("; ") || `Monday API error ${res.status}`);
+    const errorMsg = body.errors?.map((e: { message: string }) => e.message).join("; ") || `Monday.com API error (HTTP ${res.status})`;
+    throw new Error(errorMsg);
   }
   return body.data as T;
 }
 
 type ItemsPage = {
   boards: Array<{
+    id: string;
     name: string;
     columns: Array<{ id: string; title: string; type: string }>;
-    items_page: { cursor: string | null; items: Array<{ name: string; column_values: Array<{ id: string; text: string; value: string }> }> };
+    items_page: {
+      cursor: string | null;
+      items: Array<{
+        name: string;
+        column_values: Array<{ id: string; text: string; value: string }>;
+      }>;
+    };
   }>;
 };
 
 const QUERY = `
 query GetBoard($boardId: ID!, $cursor: String) {
   boards(ids: [$boardId]) {
+    id
     name
     columns { id title type }
     items_page(limit: 500, cursor: $cursor) {
@@ -56,35 +66,47 @@ async function fetchBoard(boardId: string, label: "Deals" | "Work Orders"): Prom
   let boardName = "";
 
   do {
-    const data: ItemsPage = await monday<ItemsPage>(QUERY, { boardId, cursor });
+    const data: ItemsPage = await mondayQuery<ItemsPage>(QUERY, { boardId, cursor });
     const board = data.boards[0];
-    if (!board) throw new Error(`Monday board ${boardId} was not found or is inaccessible.`);
+    if (!board) throw new Error(`Monday.com ${label} board (${boardId}) was not found or is inaccessible with the provided API token.`);
 
     columns = board.columns;
     boardName = board.name;
     for (const item of board.items_page.items) {
       const row: Row = { name: item.name };
       for (const cv of item.column_values) {
-        if (board.columns.some(c => c.id === cv.id)) row[cv.id] = cv.text ?? "";
+        if (board.columns.some(c => c.id === cv.id)) {
+          row[cv.id] = cv.text ?? "";
+        }
       }
       rows.push(row);
     }
-    cursor = data.boards[0].items_page.cursor;
+    cursor = board.items_page.cursor;
   } while (cursor);
 
-  if (process.env.MONDAY_SCHEMA_DEBUG === "true") {
-    console.info(`${label} board diagnostic`, {
-      boardId,
-      columns,
-      sampleRows: rows.slice(0, 3)
-    });
-  }
   return { boardId, boardName, rows, columns };
 }
 
-export async function fetchBusinessData(): Promise<BusinessData> {
+// In-memory short-TTL cache (15 seconds) to avoid rate limits during rapid back-and-forth chat
+let cachedData: { timestamp: number; data: BusinessData } | null = null;
+const CACHE_TTL_MS = 15 * 1000;
+
+export async function fetchBusinessData(forceRefresh = false): Promise<BusinessData> {
+  const now = Date.now();
+  if (!forceRefresh && cachedData && now - cachedData.timestamp < CACHE_TTL_MS) {
+    return cachedData.data;
+  }
+
   const dealsId = required("DEALS_BOARD_ID");
   const workOrdersId = required("WORK_ORDERS_BOARD_ID");
-  const [deals, workOrders] = await Promise.all([fetchBoard(dealsId, "Deals"), fetchBoard(workOrdersId, "Work Orders")]);
-  return { deals, workOrders };
+
+  const [deals, workOrders] = await Promise.all([
+    fetchBoard(dealsId, "Deals"),
+    fetchBoard(workOrdersId, "Work Orders")
+  ]);
+
+  const data: BusinessData = { deals, workOrders };
+  cachedData = { timestamp: now, data };
+  return data;
 }
+
